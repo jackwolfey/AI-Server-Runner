@@ -9,6 +9,9 @@
 所有查询都在工作线程执行，结果经 Qt 信号送回主线程更新 UI；
 多卡时监控第 1 块。gpu-smi 未安装 / 查询不到 GPU 时显示不可用提示。
 依赖：pip install gpu-smi
+
+可在设置菜单中完全禁用监控：禁用后不创建采样线程、不导入 gpu-smi、
+不调用其捆绑的查询程序，GPU 状态条隐藏，即不消耗任何硬件 / CPU 资源。
 """
 
 import os
@@ -89,10 +92,13 @@ class GpuMonitorBar(QGroupBox):
     _sample_ready = Signal(object)   # (name, ratio, used_mb, total_mb, top)
     _sample_error = Signal(str)
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, enabled=True):
         super().__init__(" GPU 状态", parent)
         self._stop = threading.Event()
-        self._vram_total_mb = None  # 缓存总显存，供外部查询
+        self._thread = None
+        self._running = False
+        self._enabled = False        # 先置 False，末尾按 enabled 参数统一启动
+        self._vram_total_mb = None   # 缓存总显存，供外部查询
 
         lay = QHBoxLayout(self)
         lay.setContentsMargins(10, 4, 10, 8)
@@ -122,31 +128,82 @@ class GpuMonitorBar(QGroupBox):
 
         self._sample_ready.connect(self._on_sample)
         self._sample_error.connect(self._on_error)
-        threading.Thread(target=self._worker, daemon=True,
-                         name="gpu-monitor").start()
+        if enabled:
+            self.set_enabled(True)
+        else:
+            self.hide()
+
+    # ------------------------------------------------------------ 开关
+    def set_enabled(self, on):
+        """开 / 关监控。
+
+        关闭后：采样线程退出、不再导入或调用 gpu-smi、显存缓存清空，
+        状态条隐藏，功能不消耗任何硬件采样资源。
+        """
+        on = bool(on)
+        if on == self._enabled:
+            return
+        self._enabled = on
+        if on:
+            self.gpu_name_lbl.setText("正在检测 GPU…")
+            self.vram_lbl.setText("显存 - / -")
+            self.vram_bar.setValue(0)
+            self.top_lbl.setText("")
+            self.show()
+            self._start_worker()
+        else:
+            self._stop_worker()
+            self._vram_total_mb = None
+            self.gpu_name_lbl.setText("GPU 监控已禁用")
+            self.vram_lbl.setText("显存 - / -")
+            self.vram_bar.setValue(0)
+            self.top_lbl.setText("")
+            self.hide()
+
+    def is_enabled(self):
+        return self._enabled
+
+    def _start_worker(self):
+        if self._running:
+            return
+        stop = threading.Event()   # 每次启动用独立事件，避免与旧线程互相干扰
+        self._stop = stop
+        self._running = True
+        self._thread = threading.Thread(target=self._worker, args=(stop,),
+                                        daemon=True, name="gpu-monitor")
+        self._thread.start()
+
+    def _stop_worker(self):
+        self._running = False
+        self._stop.set()
+        self._thread = None
 
     # ------------------------------------------------------------ 采样线程
-    def _worker(self):
+    def _worker(self, stop):
         self._last_err = None
         try:
             import gpu_smi
         except ImportError:
-            self._sample_error.emit(
-                "未安装第三方库 gpu-smi，请执行：pip install gpu-smi")
+            if not stop.is_set():
+                self._sample_error.emit(
+                    "未安装第三方库 gpu-smi，请执行：pip install gpu-smi")
             return
         except Exception as e:
-            self._sample_error.emit(f"加载 gpu-smi 失败：{e}")
+            if not stop.is_set():
+                self._sample_error.emit(f"加载 gpu-smi 失败：{e}")
             return
         _patch_gpu_smi_no_window(gpu_smi)
         # 首次采样失败时重试几次：驱动初始化慢等瞬时故障不应永久放弃监控
         data = None
         for _ in range(3):
-            if self._stop.is_set():
+            if stop.is_set():
                 return
             data = self._sample(gpu_smi)
             if data is not None:
                 break
-            self._stop.wait(1.0)
+            stop.wait(1.0)
+        if stop.is_set():
+            return
         if data is None:
             detail = self._last_err or "未知原因"
             self._sample_error.emit(
@@ -154,11 +211,11 @@ class GpuMonitorBar(QGroupBox):
                 f"异常）\n{detail}")
             return
         self._sample_ready.emit(data)
-        while not self._stop.is_set():
+        while not stop.is_set():
             data = self._sample(gpu_smi)
             if data is not None:
                 self._sample_ready.emit(data)
-            self._stop.wait(GPU_POLL_INTERVAL)
+            stop.wait(GPU_POLL_INTERVAL)
 
     def _sample(self, gpu_smi):
         """一次采样。返回 (name, ratio, used_mb, total_mb, top)，
@@ -252,4 +309,6 @@ class GpuMonitorBar(QGroupBox):
         return None
 
     def stop(self):
-        self._stop.set()
+        """停止采样线程（退出时调用）。"""
+        self._enabled = False
+        self._stop_worker()

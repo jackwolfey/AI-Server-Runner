@@ -51,6 +51,7 @@ class MainWindow(QMainWindow):
         self._current_preset_index = None
         self._input_snapshot = None
         self._theme = THEME_LIGHT  # 首次运行默认浅色，之后以状态文件为准
+        self._gpu_monitor_enabled = True  # 首次运行默认开启 GPU 监控
 
         self.presets = PresetStore(None)
         self.panels = []
@@ -74,6 +75,7 @@ class MainWindow(QMainWindow):
         self._close_finished.connect(self._final_close)
 
         self._load_session()
+        self._apply_gpu_monitor_setting()  # 按状态文件恢复监控开关
         self._reload_presets()
         self._snapshot_inputs()
         self._update_title()
@@ -107,8 +109,8 @@ class MainWindow(QMainWindow):
         self.hsplit.setStretchFactor(1, 0)
         self.hsplit.setSizes([760, 340])
 
-        # GPU 监控条
-        self.gpu_bar = GpuMonitorBar()
+        # GPU 监控条（初始关闭，待 _load_session 读取开关后再决定是否启动）
+        self.gpu_bar = GpuMonitorBar(enabled=False)
         top_lay.addWidget(self.gpu_bar)
 
         self.vsplit.addWidget(top)
@@ -142,16 +144,40 @@ class MainWindow(QMainWindow):
         self.vsplit.setSizes([520, 300])
 
     def _build_menu_bar(self):
-        """菜单栏：设置（主题）/ 其他（关于）。"""
+        """菜单栏：设置（主题 / GPU 监控）/ 其他（关于）。"""
         mb = self.menuBar()
 
         settings_menu = mb.addMenu("设置")
         theme_action = settings_menu.addAction("主题")
         theme_action.triggered.connect(self._choose_theme)
 
+        settings_menu.addSeparator()
+        self.gpu_monitor_action = settings_menu.addAction("启用 GPU 监控")
+        self.gpu_monitor_action.setCheckable(True)
+        self.gpu_monitor_action.setChecked(True)
+        self.gpu_monitor_action.setToolTip(
+            "取消勾选即完全禁用 GPU 监控：停止采样线程、不再导入或调用 "
+            "gpu-smi、不发起任何显卡查询，并隐藏 GPU 状态条。")
+        self.gpu_monitor_action.toggled.connect(self._on_gpu_monitor_toggled)
+
         other_menu = mb.addMenu("其他")
         about_action = other_menu.addAction("关于")
         about_action.triggered.connect(self._show_about)
+
+    def _on_gpu_monitor_toggled(self, on):
+        """菜单勾选状态变化：立即生效并持久化。"""
+        self._apply_gpu_monitor_setting(on)
+        self._save_session()
+
+    def _apply_gpu_monitor_setting(self, on=None):
+        """应用 GPU 监控开关；on 为 None 时按当前保存的偏好执行。"""
+        if on is not None:
+            self._gpu_monitor_enabled = bool(on)
+        enabled = self._gpu_monitor_enabled
+        self.gpu_monitor_action.blockSignals(True)
+        self.gpu_monitor_action.setChecked(enabled)
+        self.gpu_monitor_action.blockSignals(False)
+        self.gpu_bar.set_enabled(enabled)
 
     def _choose_theme(self):
         """菜单：设置 → 主题。确认后立即应用并持久化到会话状态。"""
@@ -911,6 +937,8 @@ class MainWindow(QMainWindow):
                     self.logs_split.setSizes([int(x) for x in lg])
             except (TypeError, ValueError):
                 pass
+        # 恢复 GPU 监控开关偏好（缺省为开启，保持旧版行为）
+        self._gpu_monitor_enabled = bool(data.get("gpu_monitor", True))
         # 恢复主题（main.py 已在启动时应用过；此处兜底 run() 等直接构造场景）
         theme = normalize_theme(data.get("theme"))
         if theme != self._theme:
@@ -924,6 +952,7 @@ class MainWindow(QMainWindow):
         data = {
             "version": 2,
             "theme": self._theme,
+            "gpu_monitor": self._gpu_monitor_enabled,
             "workdir": self.workdir_edit.text(),
             "exe": self.exe_edit.text(),
             "model": self.model_edit.text(),
